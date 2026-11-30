@@ -1,4 +1,5 @@
 import { assertBotGroupSessionAccess } from '../../../../../bots/bot-group-session-access'
+import { WORKER_INTERRUPT_GRACE_MS } from '../../../../../native-chat/agent-session-wire/termination/structured-worker-turn-interrupt'
 import { getStructuredAgentSessionHost } from '../../../../../native-chat/agent-session-wire/host/structured-agent-session-registry'
 import { structuredAgentSessionPayloadFingerprint } from '../../../../../../shared/agent-session/lifecycle/operations/structured-agent-session-mutation'
 import { shouldIgnoreInterruptIntent } from '../../../../../../shared/agent-status/lifecycle/agent-interrupt-intent'
@@ -53,7 +54,10 @@ function activeDispatch(db: OrchestrationDb, dispatchId: string) {
   return { dispatch, assignee: dispatch.assignee_handle }
 }
 
-type InterruptTurn = (signal: AbortSignal) => Promise<WorkerInterruptReceipt>
+type InterruptTurn = (
+  signal: AbortSignal,
+  remainingMs: () => number
+) => Promise<WorkerInterruptReceipt>
 
 export async function sendWithWorkerInterrupt(
   runtime: OrcaRuntimeService,
@@ -126,7 +130,7 @@ export async function sendWithWorkerInterrupt(
       const sent = send(unconfirmed, (nudge) => {
         wake = nudge
       })
-      const stopping = stop(budget.signal)
+      const stopping = stop(budget.signal, remaining)
       inFlight = stopping
       const stopped = await withTimeoutResult(stopping, remaining())
       return stopped.ok && typeof sent === 'object' && sent !== null
@@ -223,7 +227,7 @@ async function prepareChatInterrupt(
   ) {
     throw refuseWorkerInterrupt('The worker chat has no current provider connection.')
   }
-  return async (signal) => {
+  return async (signal, remainingMs) => {
     requireCurrent()
     let receipt: WorkerInterruptReceipt | undefined
     const result = await host.cancel(
@@ -241,35 +245,55 @@ async function prepareChatInterrupt(
         },
         turnId,
         workerInterrupt: {
-          requireCurrent: () => {
+          requireCurrent,
+          beforeInterrupt: () => {
             signal.throwIfAborted()
-            requireCurrent()
+            if (remainingMs() < WORKER_INTERRUPT_GRACE_MS) {
+              throw new Error(
+                `Orca could not reach the turn in time for the ${WORKER_INTERRUPT_GRACE_MS / 1_000}-second interrupt grace within its ${INTERRUPT_AND_WAKE_TIMEOUT_MS / 1_000}-second wait.`
+              )
+            }
+            try {
+              requireCurrent()
+            } catch {
+              throw new Error('The worker changed before the interrupt.')
+            }
           },
           onResult: (outcome) => {
-            receipt =
-              outcome.state === 'settled'
-                ? INTERRUPTED
-                : {
-                    state: 'interrupted',
-                    message: `The turn didn’t settle within ${outcome.graceMs / 1_000} seconds. Orca stopped the provider so it can restart on the next message. The worker and its edits are kept.`
-                  }
+            switch (outcome.state) {
+              case 'settled':
+                receipt = INTERRUPTED
+                break
+              case 'restarting':
+                receipt = {
+                  state: 'interrupted',
+                  message: `The turn didn’t settle within ${outcome.graceMs / 1_000} seconds. Orca stopped the provider so it can restart on the next message. The worker and its edits are kept.`
+                }
+                break
+              case 'refused':
+                receipt = unconfirmedChatInterrupt(dispatchId, outcome.message)
+            }
           }
         }
       }
     )
+    if (receipt) {
+      return receipt
+    }
     if (!result.ok) {
-      return {
-        state: 'unconfirmed',
-        message: `The message was saved. ${result.refusal.message} Check the worker with orca orchestration worker-show --dispatch ${dispatchId}.`
-      }
+      return unconfirmedChatInterrupt(dispatchId, result.refusal.message)
     }
     if (!result.value.cancelled) {
       return IDLE
     }
-    if (!receipt) {
-      throw refuseWorkerInterrupt('Orca could not confirm the chat worker’s turn ended.')
-    }
-    return receipt
+    throw refuseWorkerInterrupt('Orca could not confirm the chat worker’s turn ended.')
+  }
+}
+
+function unconfirmedChatInterrupt(dispatchId: string, detail: string): WorkerInterruptReceipt {
+  return {
+    state: 'unconfirmed',
+    message: `The message was saved. ${detail} Check the worker with orca orchestration worker-show --dispatch ${dispatchId}.`
   }
 }
 
