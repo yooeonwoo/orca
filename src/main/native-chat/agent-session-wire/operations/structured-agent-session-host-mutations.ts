@@ -138,6 +138,7 @@ export function cancelStructuredAgentSessionTurn(
   params: {
     envelope: AgentSessionMutationEnvelope
     turnId?: string
+    workerInterrupt?: Parameters<typeof mutateWithChatStop>[2]['workerInterrupt']
     scope?: 'background-tasks'
     taskId?: string
     prompt?: { itemId: string; expectedRevision: number }
@@ -152,6 +153,7 @@ export function cancelStructuredAgentSessionTurn(
       params.envelope,
       cancelPlan({
         ...params,
+        workerInterrupt: undefined,
         childWork: () => context.readChildWork(sessionId),
         acknowledgeStops: (evidence) => context.publishChildWork(sessionId, evidence),
         captureStops: (targets) =>
@@ -172,10 +174,13 @@ export function cancelStructuredAgentSessionTurn(
       openForProviderWrite(context, params.envelope)
     )
   }
-  const plan = cancelPlan(params)
+  const plan = cancelPlan({
+    ...params,
+    workerInterrupt: params.workerInterrupt ? true : undefined
+  })
   const { prompt } = params
   const stoppedPrePrompt =
-    !prompt && params.turnId === undefined
+    !prompt && !params.workerInterrupt && params.turnId === undefined
       ? abortProviderWaitForStop(context, caller, params.envelope, plan)
       : null
   // Only live-turn prompt Cancel reaches chat Stop; it shares the untargeted Stop path.

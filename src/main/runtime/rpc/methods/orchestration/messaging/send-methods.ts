@@ -7,6 +7,7 @@ import {
 } from '../../../../orchestration/workers/reports/dispatch-report-mailbox'
 import { orchestrationSkillRecoveryData } from '../../../../../../shared/orchestration/orchestration-rpc-contract'
 import { SendParams } from './send-params'
+import type { WorkerInterruptReceipt } from '../../../../../../shared/orchestration/workers/worker-interrupt-send'
 import { isDispatchMutationMessageType } from '../../../../../../shared/rpc-contract/orchestration/orchestration-params'
 import { assertSendParamsDeliverable } from './send-params-checks'
 import { resolveMessageRun } from '../routing'
@@ -23,6 +24,7 @@ import { routeBotMail } from './bot-chat-address'
 import { prepareSessionRecipient } from './session-recipient'
 import { sendRecipientRefusal } from './legacy-attachment-recipient-refusal'
 import { sendPointToPointMessage } from './send-point-to-point'
+import { sendWithWorkerInterrupt, refuseWorkerInterrupt } from './worker-turn-interrupt'
 import { sendGroupMessage } from './send-group'
 import { sendFederatedControlMail } from '../../../../orchestration/legacy-remote-home/send-control-mail'
 import { orchestrationCallerIdentity } from '../runs/run-scope'
@@ -96,6 +98,9 @@ export const ORCHESTRATION_SEND_METHODS = [
         ? db.findActiveRemoteAttachmentForPane(senderPaneKey)
         : undefined
       if (remoteAttachment && senderPaneKey) {
+        if (params.interrupt) {
+          throw refuseWorkerInterrupt('This worker is using a legacy paired-server connection.')
+        }
         return sendRemoteMessage({
           params,
           runtime,
@@ -205,7 +210,9 @@ export const ORCHESTRATION_SEND_METHODS = [
         assertFollowUpForItem(forItem, !federatedTarget)
         // Federated targets perform their own liveness check before relaying.
         if (addressedDispatchId && !federatedTarget) {
-          const plan = planWorkerFollowUp(db, addressedDispatchId, params.type ?? 'status')
+          const plan = params.interrupt
+            ? undefined
+            : planWorkerFollowUp(db, addressedDispatchId, params.type ?? 'status')
           assertFollowUpForItem(forItem, plan?.kind === 'start')
           // Only a settled worker awaits; mail to a working one stays synchronous until it is inserted.
           const followUp =
@@ -236,7 +243,9 @@ export const ORCHESTRATION_SEND_METHODS = [
             addressedDispatchId = followUp.dispatchId
             to = `dispatch:${addressedDispatchId}`
           }
-          assertDispatchMailboxDeliverable(runtime, db, addressedDispatchId)
+          if (!params.interrupt) {
+            assertDispatchMailboxDeliverable(runtime, db, addressedDispatchId)
+          }
           const runBound = resolveRunBoundDispatchRecipient(
             runtime,
             db,
@@ -250,6 +259,9 @@ export const ORCHESTRATION_SEND_METHODS = [
           }
         }
         if (federatedTarget) {
+          if (params.interrupt) {
+            throw refuseWorkerInterrupt('This legacy paired-server Dispatch cannot be interrupted from here.')
+          }
           sendWarnings.push(relayedDeliveryUnknownWarning(to))
         }
         const federatedControl = sendFederatedControlMail({
@@ -266,25 +278,48 @@ export const ORCHESTRATION_SEND_METHODS = [
         if (federatedControl !== undefined) {
           return federatedControl
         }
-        // Before storing, as arrival does: a waiter the nudge resolves is gone by the time the receipt reads.
-        const takenByWaiter = runtime.hasMessageWaiterFor(to, params.type ?? 'status')
-        const sent = sendPointToPointMessage({
-          params,
-          runtime,
-          db,
-          from,
-          to,
-          dispatchId: routing.dispatchId,
-          messageRunId,
-          senderPaneKey,
-          legacyCoordinatorRunId,
-          resolveProcessIncarnation: processIncarnation,
-          revalidateLegacyCoordinator,
-          recordMutationReceipt,
-          markWorkerDoneMutationEffectFree,
-          withSendWarnings: (sent) =>
-            finished?.receipt(withSendWarnings(sent)) ?? withSendWarnings(sent)
-        })
+        const recipient = to
+        const waitingForMail = () => runtime.hasMessageWaiterFor(recipient, params.type ?? 'status')
+        let takenByWaiter = false
+        const send = (
+          interrupt?: WorkerInterruptReceipt,
+          deferNudge?: (nudge: () => void) => void
+        ): unknown => {
+          // Before storing: a waiter the nudge resolves is gone by the time the receipt reads.
+          takenByWaiter = waitingForMail()
+          return sendPointToPointMessage({
+            params,
+            runtime,
+            db,
+            from,
+            to: recipient,
+            dispatchId: routing.dispatchId,
+            messageRunId,
+            senderPaneKey,
+            legacyCoordinatorRunId,
+            resolveProcessIncarnation: processIncarnation,
+            revalidateLegacyCoordinator,
+            recordMutationReceipt,
+            markWorkerDoneMutationEffectFree,
+            deferNudge,
+            withSendWarnings: (sent) => {
+              const receipt = withSendWarnings(interrupt ? { ...sent, interrupt } : sent)
+              return finished?.receipt(receipt) ?? receipt
+            }
+          })
+        }
+        const sent =
+          params.interrupt && addressedDispatchId
+            ? await sendWithWorkerInterrupt(
+                runtime,
+                db,
+                { dispatchId: addressedDispatchId, mailbox: recipient },
+                signal,
+                revalidateLegacyCoordinator,
+                waitingForMail,
+                send
+              )
+            : send()
         followThroughWorkerReport(
           runtime,
           db,
@@ -293,7 +328,7 @@ export const ORCHESTRATION_SEND_METHODS = [
         // Read only once the mail is stored: an await before it could let the worker settle and miss it.
         return federatedTarget || params.type === 'worker_done' || params.type === 'heartbeat'
           ? sent
-          : withDeliveryHoldWarning(sent, runtime, db, to, takenByWaiter)
+          : withDeliveryHoldWarning(sent, runtime, db, recipient, takenByWaiter)
       }
       return sendGroupMessage({
         params,

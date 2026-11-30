@@ -35,6 +35,10 @@ import {
 import { performCancel, type AcceptedChatStop } from './structured-agent-session-turns-cancel'
 import { contextStructuredAgentSessionCurrentWork } from '../observations/structured-agent-session-current-work'
 import type { AgentSessionTurnContext, TurnOutcome } from './structured-agent-session-turns'
+import {
+  finishStructuredWorkerInterrupt,
+  type StructuredWorkerInterrupt
+} from '../termination/structured-worker-turn-interrupt'
 import type { AgentSessionCloseObserver } from '../providers/structured-agent-session-adapter-stop'
 import {
   isStructuredAgentSessionCommandTurnId,
@@ -52,6 +56,7 @@ export function mutateWithChatStop<TValue>(
   params: {
     envelope: AgentSessionMutationEnvelope
     turnId?: string
+    workerInterrupt?: StructuredWorkerInterrupt
     stoppedPrePrompt?: boolean
     stoppedSend?: boolean
   },
@@ -61,7 +66,7 @@ export function mutateWithChatStop<TValue>(
     stop: () => Promise<StructuredAgentSessionChatStopRun>
   ) => Promise<TurnOutcome<TValue>>
 ): Promise<AgentSessionMutationResult<TValue>> {
-  const { envelope, turnId } = params
+  const { envelope, turnId, workerInterrupt } = params
   const { sessionId } = envelope
   // Replayed Stops owe no second wind-down.
   let windDown:
@@ -161,6 +166,7 @@ export function mutateWithChatStop<TValue>(
         clientOperationId: envelope.clientOperationId,
         ...named,
         acceptedStop,
+        workerInterrupt,
         stopChild,
         onStopChildError: logChildEnd,
         // Host drops the child only after proven exit; no other work runs meanwhile.
@@ -168,7 +174,24 @@ export function mutateWithChatStop<TValue>(
         endSession: (owed) => {
           stopOutcome = owed.outcome
           owed.feedbackId = feedbackId
-          windDown = { owed, ctx, stopChild }
+          const capturedTurn = target.turnId
+          windDown = {
+            owed,
+            ctx,
+            stopChild:
+              workerInterrupt && capturedTurn !== null
+                ? async () => {
+                    workerInterrupt.onResult(
+                      await finishStructuredWorkerInterrupt(
+                        ctx,
+                        { turnId: capturedTurn, stoppedAt: owed.stoppedAt },
+                        stopChild,
+                        workerInterrupt
+                      )
+                    )
+                  }
+                : stopChild
+          }
         },
         withdrewQueued: Promise.resolve(settled),
         noteFence: () => context.deps.store.getRecord(sessionId)?.lease.runtimeFence ?? ctx.fence,
@@ -179,10 +202,12 @@ export function mutateWithChatStop<TValue>(
   }
   const stop = async (ctx: AgentSessionTurnContext): Promise<ChatStopOutcome> => {
     // Capture once on the lane; the acceptance receipt owns the exact-cut withdrawal.
-    if (turnId === undefined) {
+    if (turnId === undefined && !params.workerInterrupt) {
       withdrawnCut = usageLimitStopWithdrawal(await ctx.journal.reads.usageLimitCut())
     }
-    const operations = context.acquireAborts.captureOperations(sessionId)
+    const operations = params.workerInterrupt
+      ? []
+      : context.acquireAborts.captureOperations(sessionId)
     const flight = context.startFlights.get(sessionId)
     const target = await captureChatStopTarget(ctx, {
       child: context.sessions.get(ctx.sessionId)?.child ?? null,
@@ -192,9 +217,16 @@ export function mutateWithChatStop<TValue>(
       stoppedSend: params.stoppedSend,
       withdrawsContinue: withdrawnCut !== undefined
     })
-    if (!target) {
+    if (
+      !target ||
+      (params.workerInterrupt &&
+        (target.reach !== 'interrupt' ||
+          turnId === undefined ||
+          (await contextStructuredAgentSessionCurrentWork(ctx)).activeTurnId() !== turnId))
+    ) {
       return { ok: true, value: { ...named, cancelled: false } }
     }
+    workerInterrupt?.requireCurrent()
     const previouslyStopped =
       target.turnId !== null &&
       isStructuredAgentSessionCommandTurnId(target.turnId) &&
@@ -203,7 +235,8 @@ export function mutateWithChatStop<TValue>(
       ctx,
       target,
       caller.callerKey,
-      params.stoppedSend === true || withdrawnCut !== undefined
+      params.stoppedSend === true || withdrawnCut !== undefined,
+      workerInterrupt ? true : undefined
     )
     if (!accepted.ok) {
       return accepted
@@ -217,12 +250,15 @@ export function mutateWithChatStop<TValue>(
       flight.abort()
     }
     const noteTurnId = accepted.value.turnId ?? target.turnId
+    const noteRequested =
+      !workerInterrupt &&
+      ((target.reach === 'interrupt' && (target.marks || target.turnId !== null)) ||
+        accepted.value.settled)
     const acceptedStop: AcceptedChatStop = {
       turnId: noteTurnId,
       turnScope: target.turnScope,
       previouslyStopped,
-      ...((target.reach === 'interrupt' && (target.marks || target.turnId !== null)) ||
-      accepted.value.settled
+      ...(noteRequested
         ? {
             requestNoteWrite: writeStructuredAgentSessionStopNote(
               ctx,
@@ -261,7 +297,10 @@ export function mutateWithChatStop<TValue>(
     envelope,
     {
       ...plan,
-      acceptanceRecord: { kind: 'stop-continue', enabled: turnId === undefined },
+      acceptanceRecord: {
+        kind: 'stop-continue',
+        enabled: turnId === undefined && !params.workerInterrupt
+      },
       run: (ctx) =>
         run(ctx, async () => ({ outcome: await stop(ctx), endsSession: windDown !== undefined }))
     },
@@ -285,5 +324,10 @@ export function mutateWithChatStop<TValue>(
     }
   })
   void shutdown.catch(logChildEnd)
-  return result
+  return workerInterrupt
+    ? result.then(async (value) => {
+        await shutdown
+        return value
+      })
+    : result
 }

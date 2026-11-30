@@ -33,7 +33,12 @@ export type AgentSessionStopOutcome = {
 export type AgentSessionCancelOutcome = {
   cancelled: boolean
   stop?: AgentSessionStopOutcome
-  refusal?: { detail?: ProviderDiagnostic; turnNotRunning?: true; turnMayOpen?: true }
+  refusal?: {
+    detail?: ProviderDiagnostic
+    turnNotRunning?: true
+    turnMayOpen?: true
+    unsupported?: true
+  }
   turnId?: string
 }
 
@@ -61,12 +66,18 @@ export type StructuredAgentSessionAdapterStop = {
     prompt?: { itemId: string }
     /** Original host Stop time; in-process only, for a Stop that ends the session. */
     stoppedAt?: number
+    /** Interrupt the named worker turn without stopping separate background work. */
+    workerInterrupt?: true
     dispatchStatus?: { state: AgentJournalDispatchState; recovered: boolean } | null
     /** Re-read journal turn immediately before interrupt; direct callers may omit this guard. */
     resolveLiveTurnId?: () => Promise<string | null>
   }): Promise<AgentSessionCancelOutcome>
-  /** Wait for in-flight work or grace expiry measured from interrupt issuance. */
-  awaitStoppedRequestEnd?(sessionId: string, stoppedAt: number): Promise<void>
+  /** True confirms the provider request ended; false means the deadline expired. */
+  awaitStoppedRequestEnd?(
+    sessionId: string,
+    stoppedAt: number,
+    graceMs?: number
+  ): Promise<boolean>
   /** Undefined routes through cancelTurn with the prompt. */
   routePromptCancel?(input: {
     sessionId: string

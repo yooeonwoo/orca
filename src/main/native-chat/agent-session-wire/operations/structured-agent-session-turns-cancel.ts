@@ -1,3 +1,4 @@
+import { refuse } from '../../../../shared/agent-session/failures/agent-session-wire-refusals'
 import { agentSessionFailureFact } from '../../../../shared/agent-session/failures/agent-session-failure'
 import { agentSessionFailureWords } from '../../../../shared/agent-session/failures/agent-session-failure-words'
 import type { AgentJournalStatusItem } from '../../../../shared/agent-session/journal/agent-session-journal-types'
@@ -30,6 +31,7 @@ import { readContextStructuredAgentSessionTurn } from '../observations/structure
 import type { StructuredAgentSessionStopWindDown } from '../termination/structured-agent-session-stop-wind-down'
 import type { JournalStopFailedOn } from '../../agent-session-journal/queued-messages/queued-message-pause-marks'
 import { structuredAgentSessionFailedStopMark } from '../termination/structured-agent-session-stopping'
+import type { StructuredWorkerInterrupt } from '../termination/structured-worker-turn-interrupt'
 import { settleTakenStop } from '../termination/structured-agent-session-taken-stop-settle'
 import type { AgentSessionTurnContext, TurnOutcome } from './structured-agent-session-turns'
 
@@ -85,7 +87,9 @@ export async function performCancel(
   // An accepted chat Stop owns every turn its captured child ends, whatever its event names.
   const settle = input.opensSettle
     ? await Promise.resolve(
-        ctx.journal.stopMarks.beginSettle(Boolean(input.acceptedStop && input.endSession))
+        ctx.journal.stopMarks.beginSettle(
+          Boolean(input.acceptedStop && input.endSession && !input.workerInterrupt)
+        )
       )
     : null
   const binding: StopSettleBinding = {}
@@ -113,6 +117,7 @@ type PerformCancelInput = {
   /** Absent targets all in-flight work; present targets only this current turn. */
   turnId?: string
   acceptedStop?: AcceptedChatStop
+  workerInterrupt?: StructuredWorkerInterrupt
   prompt?: { itemId: string; expectedRevision: number }
   /** End the child when a command/turn cannot be interrupted. */
   stopChild?: () => Promise<void>
@@ -195,6 +200,17 @@ async function cancelAndNote(
   let refusal: AgentSessionCancelOutcome['refusal']
   try {
     const dispatchStatus = await latestJournalDispatchObservation(ctx.journal, ctx.fence)
+    if (input.workerInterrupt) {
+      try {
+        input.workerInterrupt.requireCurrent()
+      } catch {
+        return refuseWorkerChatInterrupt(
+          ctx,
+          input.turnId,
+          'The worker changed before the interrupt.'
+        )
+      }
+    }
     const outcome: AgentSessionCancelOutcome = stoppedBefore
       ? { cancelled: false }
       : await ctx.adapter.cancelTurn({
@@ -202,6 +218,7 @@ async function cancelAndNote(
           ...(input.turnId !== undefined ? { turnId: input.turnId } : {}),
           fence: ctx.fence,
           ...(endsSession ? { stoppedAt } : {}),
+          ...(input.workerInterrupt ? { workerInterrupt: true as const } : {}),
           // Validate against the journal the client used to name its turn.
           resolveLiveTurnId: async () =>
             (await readContextStructuredAgentSessionTurn(ctx)).activeTurnId,
@@ -212,6 +229,13 @@ async function cancelAndNote(
     taken = outcome.cancelled
     cancelled = outcome.cancelled
     refusal = outcome.refusal
+    if (input.workerInterrupt && refusal?.unsupported) {
+      return refuseWorkerChatInterrupt(
+        ctx,
+        input.turnId,
+        'This chat provider does not support turn interruption.'
+      )
+    }
     stoppedTurn = outcome.turnId
     interruptFailed = refusal !== undefined && refusal.turnNotRunning !== true
     // Check work first: a live turn must never wait on queued-message withdrawal.
@@ -248,7 +272,7 @@ async function cancelAndNote(
       outcome: stopOutcome,
       noteFence: input.noteFence,
       operationId: input.clientOperationId,
-      waitsForProvider: taken === true,
+      waitsForProvider: taken === true && !input.workerInterrupt,
       stoppedAt,
       stopNote: noteIdentity,
       stopNoteWrite,
@@ -312,4 +336,20 @@ async function cancelAndNote(
       ? undefined
       : requestNoteWrite)
   return { ok: true, value }
+}
+
+
+async function refuseWorkerChatInterrupt(
+  ctx: AgentSessionTurnContext,
+  turnId: string | undefined,
+  message: string
+): Promise<TurnOutcome<AgentSessionCancelResult>> {
+  await ctx.journal.appendStopEvent(
+    { reason: 'worker-interrupt-refused', ...(turnId !== undefined ? { turnId } : {}) },
+    ctx.fence
+  )
+  return {
+    ok: false,
+    refusal: refuse('agent_session_operation_invalid', { reason: 'stopFailed' }, message)
+  }
 }

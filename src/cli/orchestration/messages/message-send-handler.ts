@@ -1,3 +1,9 @@
+import {
+  supportsWorkerInterrupt,
+  WORKER_INTERRUPT_UNSUPPORTED,
+  workerInterruptSendRefusal,
+  type WorkerInterruptReceipt
+} from '../../../shared/orchestration/workers/worker-interrupt-send'
 import type { CommandHandler } from '../../dispatch/dispatch'
 import { printResult } from '../../output/command-result-output'
 import { printOrchestrationResult } from '../agent-view'
@@ -45,7 +51,7 @@ type SendRecipientWarning = {
   message: string
 }
 
-type OrchestrationSendResult = { next?: string } & (
+type OrchestrationSendResult = { next?: string; interrupt?: WorkerInterruptReceipt } & (
   | {
       message: { id: string; run_id?: string }
       lifecycle?: LifecycleSendResult
@@ -90,9 +96,27 @@ export const ORCHESTRATION_SEND_HANDLER: Record<string, CommandHandler> = {
     if (type === 'worker_done' && body?.trim() === '') {
       throw new RuntimeClientError('invalid_argument', WORKER_DONE_BLANK_BODY_ERROR)
     }
+    const to = getOptionalStringFlag(flags, 'to')
+    const interrupt = flags.has('interrupt')
+    if (interrupt && flags.get('interrupt') !== true) {
+      throw new RuntimeClientError('invalid_argument', '--interrupt takes no value.')
+    }
+    if (interrupt) {
+      const refusal = workerInterruptSendRefusal({
+        interrupt,
+        to,
+        type,
+        on: getOptionalStringFlag(flags, 'on'),
+        onClient: getOptionalStringFlag(flags, 'on-client'),
+        item: getOptionalStringFlag(flags, 'item'),
+        chat: getOptionalStringFlag(flags, 'chat')
+      })
+      if (refusal) {
+        throw new RuntimeClientError('invalid_argument', refusal)
+      }
+    }
     await refuseAgentServerRoute('send', ctx)
     await requirePeerMailCarrier(ctx)
-    const to = getOptionalStringFlag(flags, 'to')
     if (to) {
       rejectLifecycleGroupRecipient(type, to)
     }
@@ -118,6 +142,7 @@ export const ORCHESTRATION_SEND_HANDLER: Record<string, CommandHandler> = {
     const sendParams = {
       from,
       to,
+      ...(interrupt ? { interrupt } : {}),
       chat: getOptionalStringFlag(flags, 'chat'),
       item: getOptionalStringFlag(flags, 'item'),
       ...attachedFiles(flags, cwd),
@@ -139,12 +164,30 @@ export const ORCHESTRATION_SEND_HANDLER: Record<string, CommandHandler> = {
       devMode: isDevCliInvocation()
     }
     const dispatchCapability = getOptionalStringFlag(flags, 'dispatch-capability')
+    const options = interrupt
+      ? {
+          orchestrationCapability: dispatchCapability,
+          requestSelection: {
+            paramsForStatus: (status: unknown) => {
+              if (!supportsWorkerInterrupt(status)) {
+                throw new RuntimeClientError('unsupported_capability', WORKER_INTERRUPT_UNSUPPORTED, {
+                  requestSent: false,
+                  effectsApplied: false
+                })
+              }
+              return sendParams
+            }
+          }
+        }
+      : dispatchCapability
+        ? { orchestrationCapability: dispatchCapability }
+        : undefined
     const result = await callOrchestrationMutation<OrchestrationSendResult>(
       client,
       flags,
       'orchestration.send',
       sendParams,
-      dispatchCapability ? { orchestrationCapability: dispatchCapability } : undefined,
+      options,
       // Workers report once before ending their turn; retry outages and timeouts so worker_done is not lost.
       // The 120 s budget bounds retry starts: a backoff must fit inside it, and a retry starts only if
       // it is still open after the backoff. Each attempt can then wait out the send's own inactivity
@@ -155,6 +198,9 @@ export const ORCHESTRATION_SEND_HANDLER: Record<string, CommandHandler> = {
     await requireWorkerDoneSettlement(client, type, sendParams.payload, result.result)
     if ('lifecycle' in result.result && result.result.lifecycle?.action === 'rejected') {
       throw new RuntimeClientError(result.result.lifecycle.code, result.result.lifecycle.reason)
+    }
+    if (result.result.interrupt?.state === 'unconfirmed') {
+      process.exitCode = 1
     }
     if (!flags.has('full')) {
       if ('delivery' in result.result) {
@@ -185,7 +231,11 @@ export const ORCHESTRATION_SEND_HANDLER: Record<string, CommandHandler> = {
           lifecycle && 'autoReleaseAt' in lifecycle && lifecycle.autoReleaseAt
             ? ` (terminal auto-release at ${lifecycle.autoReleaseAt})`
             : ''
-        return withWarnings(`Sent ${value.message.id}${autoRelease}`)
+        return withWarnings(
+          [`Sent ${value.message.id}${autoRelease}`, value.interrupt?.message]
+            .filter(Boolean)
+            .join('\n')
+        )
       }
       if ('delivery' in value) {
         return withWarnings(
@@ -226,6 +276,7 @@ type SendFields = {
   queuedFor?: 'run_home' | 'worker'
   lifecycle?: string
   autoReleaseAt?: string
+  interrupt?: WorkerInterruptReceipt
   warnings?: string[]
   next?: string
 }
@@ -236,6 +287,7 @@ function sendFields(value: Exclude<OrchestrationSendResult, { delivery: string }
   const common = {
     lifecycle: lifecycle?.action,
     autoReleaseAt: lifecycle && 'autoReleaseAt' in lifecycle ? lifecycle.autoReleaseAt : undefined,
+    interrupt: value.interrupt,
     warnings: value.warnings?.length ? value.warnings.map((warning) => warning.message) : undefined,
     next: value.next
   }
