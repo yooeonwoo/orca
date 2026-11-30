@@ -22,6 +22,7 @@ import { createOrchestrationRpcHarness } from '../../../rpc/methods/orchestratio
 import { projectWorkerFleet } from '../../../rpc/methods/orchestration/worker/fleet/worker-list-projection'
 import type { OrchestrationDb } from '../../db/orchestration-db'
 import { MessageWake } from '../../mailbox/runtime-message-waiters'
+import { writeInDispatchAssigneeLane } from '../../addressing/session-lineage/dispatch-assignee-lane'
 import {
   mintStructuredWorkerHandle,
   mintStructuredWorkerPaneKey,
@@ -604,5 +605,77 @@ it.each(['settled', 'fallback', 'error', 'refused'] as const)(
         expect(worker.record().lease.runtimeFence).toBeGreaterThan(1)
       }
     }
+  }
+)
+
+it.each(['custody first', 'interrupt first'] as const)(
+  'orders chat interruption and a blocked custody change with %s',
+  async (order) => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(NOW)
+    onTestFinished(() => clock.mockRestore())
+    const worker = await startWorker()
+    const { current, dispatch, database, ctx, task } = worker
+    const mailbox = `dispatch:${dispatch.id}`
+    const started = deferred<void>()
+    const release = deferred<void>()
+    const held = current.host.serialize(SESSION, async () => {
+      started.resolve()
+      await release.promise
+    })
+    await started.promise
+    current.cancelTurn.mockImplementationOnce(async () => {
+      worker.endTimeline()
+      await worker.sink.written?.()
+      return { cancelled: true }
+    })
+
+    const contender = database.createTask({ spec: 'review another file', runId: task.run_id })
+    const takeCustody = () =>
+      writeInDispatchAssigneeLane(
+        { handle: HANDLE, processIncarnation: structuredWorkerProcessIncarnation(SESSION) },
+        NOW + 3_000,
+        () =>
+          database.createDispatchContext({
+            taskId: contender.id,
+            assigneeHandle: HANDLE,
+            assigneePaneKey: mintStructuredWorkerPaneKey(SESSION),
+            processIncarnation: structuredWorkerProcessIncarnation(SESSION),
+            creator: { kind: 'system' },
+            maxDepth: 10
+          })
+      ).catch((error: unknown) => error)
+    const interrupt = () =>
+      harness.call(
+        'orchestration.send',
+        { from: 'term_coordinator', to: mailbox, interrupt: true, subject: 'Continue this task' },
+        ctx
+      )
+    const queued = vi.spyOn(current.host, 'serialize')
+    const start = performance.now()
+    let sent: ReturnType<typeof interrupt> | undefined
+    try {
+      const custody = order === 'custody first' ? takeCustody() : undefined
+      if (custody) {
+        await eventually(() => expect(queued).toHaveBeenCalledWith(SESSION, expect.any(Function)))
+      }
+      sent = interrupt()
+      await eventually(() =>
+        expect(database.getUnreadMessages(mailbox).map((message) => message.subject)).toEqual([
+          'Continue this task'
+        ])
+      )
+      const result = await (custody ?? takeCustody())
+      expect(result).toMatchObject({
+        code: 'dispatch_preamble_undelivered',
+        message: expect.stringContaining('Try again')
+      })
+    } finally {
+      release.resolve()
+    }
+    await held
+    await expect(sent).resolves.toMatchObject({ interrupt: { state: 'interrupted' } })
+    expect(performance.now() - start).toBeLessThan(20_000)
+    expect(database.getTask(contender.id)?.status).toBe('ready')
+    expect(database.getWorkerDispatch(dispatch.id)?.state).toBe('ready')
   }
 )
