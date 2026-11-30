@@ -39,6 +39,37 @@ export function withoutErasedRequiredWorktreeFields(
   return next
 }
 
+/** Applies normalized worktree metadata onto a row, preserving `worktree` identity when unchanged. */
+export function applyWorktreeMetaToRow<
+  T extends Pick<Worktree, 'branch' | 'displayName' | 'displayNameMode'> &
+    Partial<WorktreeMeta> &
+    Record<string, unknown>
+>(worktree: T, updates: Partial<WorktreeMeta>): T {
+  const normalized = normalizeWorkspaceAttachmentUpdate(worktree, updates)
+  const next: T = { ...worktree, ...normalized }
+  if (updates.displayNameIsPinned !== undefined) {
+    next.displayNameMode = updates.displayNameIsPinned ? 'fixed' : 'automatic'
+    if (updates.displayNameIsPinned === false && !updates.displayName?.trim()) {
+      const automaticName = branchName(next.branch)
+      // A detached worktree has no branch-derived label; keep the old text until the host
+      // projection supplies its repo/path fallback instead of flashing an empty sidebar row.
+      next.displayName = automaticName || worktree.displayName
+    }
+  }
+  if (
+    !Object.is(worktree.displayNameMode, next.displayNameMode) ||
+    !Object.is(worktree.displayName, next.displayName)
+  ) {
+    return next
+  }
+  for (const key of Object.keys(normalized)) {
+    if (!Object.hasOwn(worktree, key) || !Object.is(worktree[key], next[key])) {
+      return next
+    }
+  }
+  return worktree
+}
+
 export function applyWorktreeUpdates(
   worktreesByRepo: Record<string, Worktree[]>,
   worktreeId: string,
@@ -57,17 +88,9 @@ export function applyWorktreeUpdates(
     if (worktree.id !== worktreeId || !worktreeRowMatchesMetaHost(worktree, executionHostId)) {
       return worktree
     }
-
-    changed = true
-    const next = { ...worktree, ...normalizeWorkspaceAttachmentUpdate(worktree, updates) }
-    if (updates.displayNameIsPinned !== undefined) {
-      next.displayNameMode = updates.displayNameIsPinned ? 'fixed' : 'automatic'
-      if (updates.displayNameIsPinned === false && !updates.displayName?.trim()) {
-        const automaticName = branchName(next.branch)
-        // A detached worktree has no branch-derived label; keep the old text until the host
-        // projection supplies its repo/path fallback instead of flashing an empty sidebar row.
-        next.displayName = automaticName || worktree.displayName
-      }
+    const next = applyWorktreeMetaToRow(worktree, updates)
+    if (next !== worktree) {
+      changed = true
     }
     return next
   })
